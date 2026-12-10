@@ -298,6 +298,12 @@ fn from_track_item(item: &shared::TrackItem, kind: film::TrackKind, builder: &mu
     let mut out = builder.clip(film::ItemId(item.item.0), kind, &item.name, item.start, item.duration, item.source_in);
     if let Some(meta) = legacy_or_ext(&item.ext) {
         out.custom_label_color = meta.get("custom_label_color").and_then(|v| serde_json::from_value(v.clone()).ok());
+        // A multi-camera clip from another editor: the video track of the source it shows.
+        if kind == film::TrackKind::Video
+            && let Some(angle) = meta.get("multicam_angle").and_then(serde_json::Value::as_u64).and_then(|a| u32::try_from(a).ok())
+        {
+            out.multicam = Some(film::MulticamSel { enabled: true, angle });
+        }
     }
     out.id = film::ClipId(item.id.0);
     out.item = film::ItemId(item.item.0);
