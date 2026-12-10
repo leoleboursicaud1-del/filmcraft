@@ -993,7 +993,77 @@ pub(crate) fn import_prproj(bytes: &[u8], opts: &crate::ImportOptions, report: &
         craft_prproj::Error::Parse { format, message } => crate::Error::Parse { format, message },
         craft_prproj::Error::Empty => crate::Error::Empty,
     })?;
-    into_film(imported, report)
+    let mut imported = into_film(imported, report)?;
+    embed_lut_files(&mut imported.project, report);
+    Ok(imported)
+}
+
+/// Color grading LUTs that an imported project names by file path are copied into the project's
+/// LUT library, and the effect points at the library entry, so the grade travels with the
+/// project. A file that cannot be read is reported and its LUT left off.
+fn embed_lut_files(project: &mut film::Project, report: &mut crate::Report) {
+    let mut by_path: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    let ids: Vec<film::ItemId> = project.sequences().map(|i| i.id).collect();
+    for id in ids {
+        let mut wanted = Vec::new();
+        if let Some(seq) = project.sequence(id) {
+            for track in seq.video_tracks.iter() {
+                for clip in &track.items {
+                    for e in clip.effects.iter().filter(|e| e.effect == "lumetri") {
+                        for key in ["input_lut", "look_lut"] {
+                            if let Some(film::ParamValue::Text(path)) = e.param(key).map(|p| &p.value)
+                                && !path.is_empty()
+                                && !path.starts_with("lib:")
+                                && !path.starts_with("builtin:")
+                            {
+                                wanted.push(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for path in wanted {
+            if by_path.contains_key(&path) {
+                continue;
+            }
+            let format = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let text = match std::fs::metadata(&path) {
+                _ if !matches!(format.as_str(), "cube" | "3dl") => Err(format!("{path}: not a .cube or .3dl LUT")),
+                Ok(m) if m.len() > film::MAX_LUT_TEXT_BYTES as u64 => Err(format!("{path}: LUT file too large")),
+                Ok(_) => std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}")),
+                Err(e) => Err(format!("{path}: {e}")),
+            };
+            let entry = match text {
+                Ok(text) => {
+                    let lut_id = format!("lut{}", project.alloc_id());
+                    let name = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "LUT".into());
+                    project.luts.push(film::ProjectLut { id: lut_id.clone(), name, source_path: Some(path.clone()), format, text: text.into() });
+                    Some(lut_id)
+                }
+                Err(message) => {
+                    report.push_n(crate::Level::Warning, format!("color grading LUT not loaded: {message}"), 1);
+                    None
+                }
+            };
+            by_path.insert(path, entry);
+        }
+        let Some(seq) = project.sequence_mut(id) else { continue };
+        for track in seq.video_tracks.iter_mut() {
+            for clip in &mut track.items {
+                for e in clip.effects.iter_mut().filter(|e| e.effect == "lumetri") {
+                    for key in ["input_lut", "look_lut"] {
+                        if let Some(p) = e.param_mut(key)
+                            && let film::ParamValue::Text(path) = &p.value
+                            && let Some(entry) = by_path.get(path)
+                        {
+                            p.value = film::ParamValue::Text(entry.as_ref().map(|id| format!("lib:{id}")).unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Write `seq` with a shared timeline writer, after noting the marker details it cannot keep.
